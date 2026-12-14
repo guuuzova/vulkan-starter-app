@@ -48,6 +48,12 @@ FetchContent_Declare(
 	GIT_TAG v1.92.9
 )
 
+FetchContent_Declare(
+	lodepng
+	GIT_REPOSITORY https://github.com/lvandeve/lodepng.git
+	GIT_TAG 95678a980e3f3d5633fa4a58a8d3e7b3854d64ee
+)
+
 find_package(Vulkan REQUIRED)
 
 set(GLFW_LIBRARY_TYPE STATIC)
@@ -60,6 +66,7 @@ FetchContent_MakeAvailable(
 	vk-bootstrap
 	VulkanMemoryAllocator
 	imgui
+	lodepng
 )
 
 target_link_libraries(${PROJECT_NAME} PRIVATE
@@ -69,8 +76,9 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 	GPUOpen::VulkanMemoryAllocator
 )
 
-target_include_directories(${PROJECT_NAME} PRIVATE ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
+target_include_directories(${PROJECT_NAME} PRIVATE ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends ${lodepng_SOURCE_DIR})
 target_sources(${PROJECT_NAME} PRIVATE
+	${lodepng_SOURCE_DIR}/lodepng.cpp
 	${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp
 	${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp
 	${imgui_SOURCE_DIR}/imgui.cpp
@@ -80,35 +88,31 @@ target_sources(${PROJECT_NAME} PRIVATE
 	${imgui_SOURCE_DIR}/imgui_demo.cpp
 )
 
-# Compile shaders
-find_program(GLSLC_FOUND glslc)
-if(GLSLC_FOUND)
-	set(_SHADER_BINARIES)
+# Compile shaders in the build directory and put runtime assets beside the executable.
+find_program(GLSLC_FOUND NAMES glslc HINTS "$ENV{VULKAN_SDK}/Bin" REQUIRED)
+set(SHADER_BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/compiled-shaders")
+file(MAKE_DIRECTORY "${SHADER_BINARY_DIR}")
 
-	macro(compile_shader SHADER_FILE)
-		set(SHADER_SOURCE ${CMAKE_SOURCE_DIR}/shaders/${SHADER_FILE})
-		set(SHADER_BINARY ${SHADER_FILE}.spv)
-		set(SHADER_BINARY_PATH ${CMAKE_SOURCE_DIR}/shaders/${SHADER_BINARY})
+foreach(SHADER_FILE IN ITEMS shader.vert shader.frag)
+	set(SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SHADER_FILE}")
+	set(SHADER_BINARY "${SHADER_BINARY_DIR}/${SHADER_FILE}.spv")
+	add_custom_command(
+		OUTPUT "${SHADER_BINARY}"
+		COMMAND "${GLSLC_FOUND}" "${SHADER_SOURCE}" -o "${SHADER_BINARY}"
+		DEPENDS "${SHADER_SOURCE}"
+		COMMENT "Compiling ${SHADER_FILE} shader"
+		VERBATIM
+	)
+	list(APPEND SHADER_BINARIES "${SHADER_BINARY}")
+endforeach()
 
-		add_custom_command(
-			OUTPUT ${SHADER_BINARY_PATH}
-			COMMAND glslc ${SHADER_SOURCE} -o ${SHADER_BINARY_PATH}
-			DEPENDS ${SHADER_SOURCE}
-			COMMENT "Compiling ${SHADER_FILE} shader"
-		)
-
-		list(APPEND _SHADER_BINARIES ${SHADER_BINARY_PATH})
-	endmacro()
-
-	# To compile shader file, use compile_shader function with a file name
-	# of a shader inside shaders directory. See example below:
-
-	# compile_shader(example.vert)
-	# compile_shader(example.frag)
-
-	compile_shader(shader.vert)
-	compile_shader(shader.frag)
-
-	add_custom_target(shaders DEPENDS ${_SHADER_BINARIES})
-	add_dependencies(${PROJECT_NAME} shaders)
-endif()
+set(TEXTURE_FILE "${CMAKE_CURRENT_SOURCE_DIR}/textures/cat.png")
+set(APP_DIRECTORY "$<TARGET_FILE_DIR:${PROJECT_NAME}>")
+add_custom_target(runtime_assets
+	COMMAND ${CMAKE_COMMAND} -E make_directory "${APP_DIRECTORY}/shaders" "${APP_DIRECTORY}/textures"
+	COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SHADER_BINARIES} "${APP_DIRECTORY}/shaders"
+	COMMAND ${CMAKE_COMMAND} -E copy_if_different "${TEXTURE_FILE}" "${APP_DIRECTORY}/textures"
+	DEPENDS ${SHADER_BINARIES} "${TEXTURE_FILE}"
+	VERBATIM
+)
+add_dependencies(${PROJECT_NAME} runtime_assets)

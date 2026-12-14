@@ -1,7 +1,18 @@
 #include <cstdint>
 #include <climits>
 
+#include <filesystem>
 #include <iostream>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
@@ -21,9 +32,21 @@ constexpr char default_window_title[] = "Vulkan Starter App";
 
 GLFWwindow* glfw_window;
 
+std::filesystem::path executableDirectory(const char* program_path) {
+#ifdef _WIN32
+	constexpr DWORD capacity = 32768;
+	wchar_t path[capacity];
+	const DWORD length = GetModuleFileNameW(nullptr, path, capacity);
+	if (length > 0 && length < capacity) {
+		return std::filesystem::path(path, path + length).parent_path();
+	}
+#endif
+	return std::filesystem::absolute(program_path).parent_path();
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char* argv[]) {
 	int status = EXIT_SUCCESS;
 
 	if (!glfwInit()) {
@@ -66,10 +89,10 @@ int main() {
 		goto err_graphics_init;
 	}
 
-	if (!application::initialize()) {
+	if (!application::initialize(executableDirectory(argc > 0 ? argv[0] : "."))) {
 		std::cerr << "Failed to initialize application\n";
 		status = EXIT_FAILURE;
-		goto err_application_init;
+		goto shutdown_application;
 	}
 
 	while (!glfwWindowShouldClose(glfw_window)) {
@@ -85,19 +108,24 @@ int main() {
 			continue;
 		}
 
-		ImGui_ImplGlfw_NewFrame();
+		// Ждём предыдущий кадр до записи в общие буферы сцены и моделей
+		const graphics::internal::FrameData fd = graphics::internal::prepare();
+		if (fd.command_buffer == VK_NULL_HANDLE) {
+			status = EXIT_FAILURE;
+			break;
+		}
 
+		ImGui_ImplGlfw_NewFrame();
 		ImGui::NewFrame();
 		application::update(time);
 		ImGui::Render();
 
-		graphics::internal::FrameData fd = graphics::internal::prepare();
 		application::render(fd);
 		graphics::internal::submitAndPresent();
 	}
 
+shutdown_application:
 	application::shutdown();
-err_application_init:
 	graphics::internal::shutdown();
 err_graphics_init:
 	ImGui_ImplGlfw_Shutdown();
@@ -108,5 +136,5 @@ err_imgui_init:
 err_null_window:
 	glfwTerminate();
 
-	return 0;
+	return status;
 }

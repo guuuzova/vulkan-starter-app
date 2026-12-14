@@ -4,12 +4,13 @@
 #include <cstdint>
 #include <cstring>
 
-#include <algorithm>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <vector>
 
 #include <imgui.h>
+#include <lodepng.h>
 
 #include "math.hpp"
 
@@ -20,7 +21,7 @@ namespace {
 struct Vertex {
 	float position[3];
 	float normal[3];
-	float color[3];
+	float uv[2];
 };
 
 // Треугольная пирамида: вершина сверху (ось y направлена вниз) и основание
@@ -81,16 +82,13 @@ struct SpotLightData {
 };
 
 // Данные одной модели (зеркалит ModelUniforms в шейдере, std140)
-struct ModelUniforms {
-	float model[16];         // 0-63
-	float albedo[3];         // 64-75
-	float padding0;
-	float specular[3];       // 80-91
-	float alpha;             // 92-95
-	float use_vertex_colors; // 96-99
+struct alignas(16) ModelUniforms {
+	float model[16];   // 0-63
+	float specular[3]; // 64-75
+	float alpha;       // 76-79
 };
 
-// Один объект на сцене: его параметры из интерфейса и его собственные ресурсы Vulkan
+// Один объект на сцене и его параметры из интерфейса
 struct Object {
 	int id; // постоянный номер объекта для интерфейса
 
@@ -100,10 +98,8 @@ struct Object {
 	float scale[3];
 
 	// Материал по модели Блинн-Фонга
-	float albedo[3];        // цвет диффузной составляющей
 	float specular[3];      // цвет блика
 	float alpha;            // коэффициент блика (чем больше, тем меньше и резче блик)
-	bool use_vertex_colors; // умножать альбедо на цвета вершин
 
 	// Анимация: движение по восьмёрке вокруг position и вращение
 	bool animation_playing;
@@ -112,12 +108,6 @@ struct Object {
 	float trajectory_radius; // радиус траектории
 	float spin_speed;        // скорость вращения вокруг своей оси, градусов в секунду
 	float swing_amplitude;   // амплитуда раскачивания вокруг оси Z, градусы
-
-	// У каждого объекта свой uniform буфер и свой набор дескрипторов (set = 1)
-	VkBuffer uniform_buffer;
-	VmaAllocation uniform_buffer_allocation;
-	ModelUniforms* uniform_buffer_memory;
-	VkDescriptorSet descriptor_set;
 };
 
 // Источники света в интерфейсе
@@ -138,7 +128,7 @@ struct SpotLight {
 	float outer_angle; // градусы
 };
 
-// Сколько объектов максимум можно создать: столько наборов set = 1 выделяет пул
+// Сколько объектов помещается в динамический uniform буфер
 constexpr uint32_t max_objects = 16;
 
 // Сколько источников помещается в storage буферы. Это ограничение только
@@ -163,11 +153,26 @@ VkPipeline vk_pipeline;
 
 VkBuffer vk_vertex_buffer;
 VmaAllocation vk_vertex_buffer_allocation;
-Vertex* vk_vertex_buffer_memory;
 
 VkBuffer vk_index_buffer;
 VmaAllocation vk_index_buffer_allocation;
-uint32_t* vk_index_buffer_memory;
+
+// Общая текстура и динамический uniform буфер моделей (set = 1)
+VkImage vk_texture;
+VmaAllocation vk_texture_allocation;
+VkImageView vk_texture_view;
+VkSampler vk_texture_sampler;
+constexpr VkImageSubresourceRange texture_range = {
+	.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+	.levelCount = 1,
+	.layerCount = 1,
+};
+
+VkBuffer vk_model_uniform_buffer;
+VmaAllocation vk_model_uniform_buffer_allocation;
+std::byte* vk_model_uniform_buffer_memory;
+VkDeviceSize model_uniform_stride;
+VkDescriptorSet vk_model_descriptor_set;
 
 // Ресурсы сцены: uniform буфер, два storage буфера и набор дескрипторов на них
 VkBuffer vk_scene_uniform_buffer;
@@ -209,8 +214,15 @@ float toRadians(float degrees) {
 	return degrees * float(M_PI) / 180.0f;
 }
 
-// Процедурно строит сетку пирамиды: для каждой грани 3 вершины с нормалью грани
+// У каждой грани три вершины со своей нормалью и координатами текстуры
 void buildPyramid() {
+	// Выбираем участок фото, на котором оба глаза попадают внутрь грани
+	constexpr float face_uv[3][2] = {
+		{ 0.42f, 0.0f },
+		{ 0.0f, 0.85f },
+		{ 1.0f, 0.85f },
+	};
+
 	for (size_t face = 0; face < 4; ++face) {
 		const math::Vector3 a = corners[faces[face][0]];
 		const math::Vector3 b = corners[faces[face][1]];
@@ -232,37 +244,16 @@ void buildPyramid() {
 			vertex.normal[1] = normal.y;
 			vertex.normal[2] = normal.z;
 
+			vertex.uv[0] = face_uv[k][0];
+			vertex.uv[1] = face_uv[k][1];
+
 			indices[face * 3 + k] = uint32_t(face * 3 + k);
 		}
 	}
 }
 
-// Процедурные цвета вершин: каждая координата вершины в локальной системе
-// переводится в диапазон [0, 1] внутри габаритов фигуры и становится каналом цвета
-// (x -> красный, y -> зелёный, z -> синий)
-void assignVertexColors() {
-	float min[3] = { vertices[0].position[0], vertices[0].position[1], vertices[0].position[2] };
-	float max[3] = { min[0], min[1], min[2] };
-
-	// Ищем габариты фигуры
-	for (size_t i = 1; i < vertex_count; ++i) {
-		for (int axis = 0; axis < 3; ++axis) {
-			min[axis] = std::min(min[axis], vertices[i].position[axis]);
-			max[axis] = std::max(max[axis], vertices[i].position[axis]);
-		}
-	}
-
-	for (size_t i = 0; i < vertex_count; ++i) {
-		for (int axis = 0; axis < 3; ++axis) {
-			vertices[i].color[axis] = (vertices[i].position[axis] - min[axis]) /
-			                          (max[axis] - min[axis]);
-		}
-	}
-}
-
-// Объект с настройками по умолчанию в точке (x, y, z) с альбедо (r, g, b)
-// Поля Vulkan здесь не заполняются: их создаёт createObjectResources()
-Object makeObject(float x, float y, float z, float r, float g, float b) {
+// Объект с настройками по умолчанию в точке (x, y, z)
+Object makeObject(float x, float y, float z) {
 	Object object = {};
 
 	object.position[0] = x;
@@ -277,16 +268,11 @@ Object makeObject(float x, float y, float z, float r, float g, float b) {
 	object.scale[1] = 1.0f;
 	object.scale[2] = 1.0f;
 
-	object.albedo[0] = r;
-	object.albedo[1] = g;
-	object.albedo[2] = b;
-
 	object.specular[0] = 0.5f;
 	object.specular[1] = 0.5f;
 	object.specular[2] = 0.5f;
 
 	object.alpha = 32.0f;
-	object.use_vertex_colors = false;
 
 	object.animation_playing = false;
 	object.animation_time = 0.0f;
@@ -300,8 +286,9 @@ Object makeObject(float x, float y, float z, float r, float g, float b) {
 
 // Создаёт буфер в памяти, доступной процессору для записи, и сразу отображает
 // её (memory mapping), чтобы данные в буфер можно было копировать через memcpy
+template<typename T>
 bool createMappedBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
-                        VkBuffer& buffer, VmaAllocation& allocation, void** memory) {
+                        VkBuffer& buffer, VmaAllocation& allocation, T*& memory) {
 	auto& context = graphics::internal::context;
 
 	const VkBufferCreateInfo buffer_info = {
@@ -315,31 +302,22 @@ bool createMappedBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
 		.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT |
 		         VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
 		.usage = VMA_MEMORY_USAGE_AUTO,
+		.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
 	};
 
+	VmaAllocationInfo mapped_info;
 	if (vmaCreateBuffer(context.allocator, &buffer_info, &allocation_info,
-	                    &buffer, &allocation, nullptr) != VK_SUCCESS) {
+	                    &buffer, &allocation, &mapped_info) != VK_SUCCESS) {
 		std::cerr << "Failed to create and allocate buffer\n";
 		return false;
 	}
 
-	if (vmaMapMemory(context.allocator, allocation, memory) != VK_SUCCESS) {
-		std::cerr << "Failed to map buffer memory\n";
-		return false;
-	}
-
+	memory = static_cast<T*>(mapped_info.pMappedData);
 	return true;
 }
 
-void destroyMappedBuffer(VkBuffer buffer, VmaAllocation allocation) {
-	auto& context = graphics::internal::context;
-
-	vmaUnmapMemory(context.allocator, allocation);
-	vmaDestroyBuffer(context.allocator, buffer, allocation);
-}
-
 // Читаем SPIR-V файл, скомпилированный glslc, и создаём из него шейдерный модуль
-VkShaderModule loadShaderModule(const char path[]) {
+VkShaderModule loadShaderModule(const std::filesystem::path& path) {
 	std::ifstream file(path, std::ios::binary | std::ios::ate);
 	if (!file.is_open()) {
 		std::cerr << "Failed to open shader file " << path << '\n';
@@ -368,12 +346,15 @@ VkShaderModule loadShaderModule(const char path[]) {
 	return result;
 }
 
-bool createPipeline() {
+bool createPipeline(const std::filesystem::path& app_directory) {
 	auto& context = graphics::internal::context;
 
-	VkShaderModule vk_vertex_shader = loadShaderModule("shaders/shader.vert.spv");
-	VkShaderModule vk_fragment_shader = loadShaderModule("shaders/shader.frag.spv");
+	const auto shader_directory = app_directory / "shaders";
+	VkShaderModule vk_vertex_shader = loadShaderModule(shader_directory / "shader.vert.spv");
+	VkShaderModule vk_fragment_shader = loadShaderModule(shader_directory / "shader.frag.spv");
 	if (vk_vertex_shader == nullptr || vk_fragment_shader == nullptr) {
+		vkDestroyShaderModule(context.device, vk_fragment_shader, nullptr);
+		vkDestroyShaderModule(context.device, vk_vertex_shader, nullptr);
 		std::cerr << "Failed to load shaders\n";
 		return false;
 	}
@@ -419,8 +400,8 @@ bool createPipeline() {
 		{
 			.location = 2,
 			.binding = 0,
-			.format = VK_FORMAT_R32G32B32_SFLOAT,
-			.offset = offsetof(Vertex, color),
+			.format = VK_FORMAT_R32G32_SFLOAT,
+			.offset = offsetof(Vertex, uv),
 		},
 	};
 
@@ -507,6 +488,8 @@ bool createPipeline() {
 
 	if (vkCreatePipelineLayout(context.device, &layout_info, nullptr,
 	                           &vk_pipeline_layout) != VK_SUCCESS) {
+		vkDestroyShaderModule(context.device, vk_fragment_shader, nullptr);
+		vkDestroyShaderModule(context.device, vk_vertex_shader, nullptr);
 		std::cerr << "Failed to create pipeline layout\n";
 		return false;
 	}
@@ -544,27 +527,223 @@ bool createPipeline() {
 	return true;
 }
 
-// Вершинный и индексный буферы пирамиды
-bool createMeshBuffers() {
+bool createDeviceBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
+                        VkBuffer& buffer, VmaAllocation& allocation) {
+	auto& context = graphics::internal::context;
+	const VkBufferCreateInfo buffer_info = {
+		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+		.size = size,
+		.usage = usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+	};
+	const VmaAllocationCreateInfo allocation_info = {
+		.usage = VMA_MEMORY_USAGE_AUTO,
+		.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+	};
+
+	return vmaCreateBuffer(context.allocator, &buffer_info, &allocation_info,
+	                       &buffer, &allocation, nullptr) == VK_SUCCESS;
+}
+
+bool createTexture(VkExtent3D extent) {
+	auto& context = graphics::internal::context;
+	const VkImageCreateInfo image_info = {
+		.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+		.imageType = VK_IMAGE_TYPE_2D,
+		.format = VK_FORMAT_R8G8B8A8_UNORM,
+		.extent = extent,
+		.mipLevels = 1,
+		.arrayLayers = 1,
+		.samples = VK_SAMPLE_COUNT_1_BIT,
+		.tiling = VK_IMAGE_TILING_OPTIMAL,
+		.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+		.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+	};
+	const VmaAllocationCreateInfo allocation_info = {
+		.usage = VMA_MEMORY_USAGE_AUTO,
+		.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+	};
+
+	if (vmaCreateImage(context.allocator, &image_info, &allocation_info,
+	                   &vk_texture, &vk_texture_allocation, nullptr) != VK_SUCCESS) {
+		return false;
+	}
+
+	const VkImageViewCreateInfo view_info = {
+		.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+		.image = vk_texture,
+		.viewType = VK_IMAGE_VIEW_TYPE_2D,
+		.format = image_info.format,
+		.subresourceRange = texture_range,
+	};
+	if (vkCreateImageView(context.device, &view_info, nullptr, &vk_texture_view) != VK_SUCCESS) {
+		return false;
+	}
+
+	const VkSamplerCreateInfo sampler_info = {
+		.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+		.magFilter = VK_FILTER_LINEAR,
+		.minFilter = VK_FILTER_LINEAR,
+		.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+		.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+		.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+		.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+	};
+	return vkCreateSampler(context.device, &sampler_info, nullptr, &vk_texture_sampler) == VK_SUCCESS;
+}
+
+// В staging буфере идут подряд вершины, индексы, затем пиксели RGBA8
+constexpr VkDeviceSize index_offset = sizeof(vertices);
+constexpr VkDeviceSize texture_offset = index_offset + sizeof(indices);
+
+void recordStaticUpload(VkCommandBuffer commands, VkBuffer staging, VkExtent3D extent) {
+	const VkBufferCopy vertex_copy = { .size = sizeof(vertices) };
+	const VkBufferCopy index_copy = { .srcOffset = index_offset, .size = sizeof(indices) };
+	vkCmdCopyBuffer(commands, staging, vk_vertex_buffer, 1, &vertex_copy);
+	vkCmdCopyBuffer(commands, staging, vk_index_buffer, 1, &index_copy);
+
+	VkImageMemoryBarrier image_barrier = {
+		.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+		.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+		.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+		.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		.image = vk_texture,
+		.subresourceRange = texture_range,
+	};
+	vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+	                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+	                     0, nullptr, 0, nullptr, 1, &image_barrier);
+
+	const VkBufferImageCopy texture_copy = {
+		.bufferOffset = texture_offset,
+		.imageSubresource = { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1 },
+		.imageExtent = extent,
+	};
+	vkCmdCopyBufferToImage(commands, staging, vk_texture,
+	                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &texture_copy);
+
+	// Перед отрисовкой разрешаем чтение геометрии и выборку из текстуры
+	const VkMemoryBarrier mesh_barrier = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+		.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+		.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT,
+	};
+	image_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	image_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+	image_barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	image_barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT,
+	                     VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+	                     0, 1, &mesh_barrier, 0, nullptr, 1, &image_barrier);
+}
+
+bool uploadStaticResources(const std::vector<unsigned char>& pixels, VkExtent3D extent) {
+	auto& context = graphics::internal::context;
+
+	// Временные ресурсы освобождаются после ожидания загрузки или при ошибке
+	struct Upload {
+		VkBuffer staging = VK_NULL_HANDLE;
+		VmaAllocation allocation = VK_NULL_HANDLE;
+		VkCommandPool pool = VK_NULL_HANDLE;
+		VkFence fence = VK_NULL_HANDLE;
+
+		~Upload() {
+			auto& context = graphics::internal::context;
+			vkDestroyFence(context.device, fence, nullptr);
+			vkDestroyCommandPool(context.device, pool, nullptr);
+			vmaDestroyBuffer(context.allocator, staging, allocation);
+		}
+	} upload;
+
+	std::byte* memory;
+	if (!createMappedBuffer(texture_offset + pixels.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+	                        upload.staging, upload.allocation, memory)) {
+		return false;
+	}
+	memcpy(memory, vertices, sizeof(vertices));
+	memcpy(memory + index_offset, indices, sizeof(indices));
+	memcpy(memory + texture_offset, pixels.data(), pixels.size());
+
+	const VkCommandPoolCreateInfo pool_info = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+		.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
+		.queueFamilyIndex = context.graphics_queue_index,
+	};
+	if (vkCreateCommandPool(context.device, &pool_info, nullptr, &upload.pool) != VK_SUCCESS) {
+		return false;
+	}
+
+	const VkCommandBufferAllocateInfo command_info = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+		.commandPool = upload.pool,
+		.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+		.commandBufferCount = 1,
+	};
+	VkCommandBuffer commands;
+	if (vkAllocateCommandBuffers(context.device, &command_info, &commands) != VK_SUCCESS) {
+		return false;
+	}
+
+	const VkCommandBufferBeginInfo begin_info = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+		.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+	};
+	if (vkBeginCommandBuffer(commands, &begin_info) != VK_SUCCESS) {
+		return false;
+	}
+	recordStaticUpload(commands, upload.staging, extent);
+	if (vkEndCommandBuffer(commands) != VK_SUCCESS) {
+		return false;
+	}
+
+	const VkFenceCreateInfo fence_info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+	if (vkCreateFence(context.device, &fence_info, nullptr, &upload.fence) != VK_SUCCESS) {
+		return false;
+	}
+	const VkSubmitInfo submit_info = {
+		.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+		.commandBufferCount = 1,
+		.pCommandBuffers = &commands,
+	};
+	if (vkQueueSubmit(context.graphics_queue, 1, &submit_info, upload.fence) != VK_SUCCESS) {
+		return false;
+	}
+	return vkWaitForFences(context.device, 1, &upload.fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+}
+
+bool createStaticResources(const std::filesystem::path& app_directory) {
+	const auto texture_path = app_directory / "textures" / "cat.png";
+	std::ifstream texture_file(texture_path, std::ios::binary);
+	if (!texture_file) {
+		std::cerr << "Failed to open " << texture_path << '\n';
+		return false;
+	}
+	const std::vector<unsigned char> png_data{
+		std::istreambuf_iterator<char>{texture_file},
+		std::istreambuf_iterator<char>{},
+	};
+	std::vector<unsigned char> pixels;
+	unsigned width, height;
+	const unsigned error = lodepng::decode(pixels, width, height, png_data);
+	if (error != 0) {
+		std::cerr << "Failed to load " << texture_path << ": " << lodepng_error_text(error) << '\n';
+		return false;
+	}
+
 	buildPyramid();
-	assignVertexColors();
-
-	if (!createMappedBuffer(sizeof(vertices), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-	                        vk_vertex_buffer, vk_vertex_buffer_allocation,
-	                        (void**)&vk_vertex_buffer_memory)) {
+	const VkExtent3D extent = { width, height, 1 };
+	if (!createDeviceBuffer(sizeof(vertices), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+	                        vk_vertex_buffer, vk_vertex_buffer_allocation) ||
+	    !createDeviceBuffer(sizeof(indices), VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+	                        vk_index_buffer, vk_index_buffer_allocation) ||
+	    !createTexture(extent) ||
+	    !uploadStaticResources(pixels, extent)) {
+		std::cerr << "Failed to create or upload geometry and texture\n";
 		return false;
 	}
-
-	memcpy(vk_vertex_buffer_memory, vertices, sizeof(vertices));
-
-	if (!createMappedBuffer(sizeof(indices), VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-	                        vk_index_buffer, vk_index_buffer_allocation,
-	                        (void**)&vk_index_buffer_memory)) {
-		return false;
-	}
-
-	memcpy(vk_index_buffer_memory, indices, sizeof(indices));
-
 	return true;
 }
 
@@ -609,14 +788,19 @@ bool createDescriptorSetLayouts() {
 		return false;
 	}
 
-	// set = 1: данные модели
+	// set = 1: динамический буфер моделей и общая текстура
 	const VkDescriptorSetLayoutBinding model_bindings[] = {
 		{
-			// binding = 0: uniform буфер ModelUniforms
 			.binding = 0,
-			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
 			.descriptorCount = 1,
 			.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+		},
+		{
+			.binding = 1,
+			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+			.descriptorCount = 1,
+			.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
 		},
 	};
 
@@ -635,28 +819,32 @@ bool createDescriptorSetLayouts() {
 	return true;
 }
 
-// Пул, из которого выделяются набор сцены и наборы всех объектов
+// Пул выделяет один набор сцены и один общий набор моделей
 bool createDescriptorPool() {
 	auto& context = graphics::internal::context;
 
-	// Uniform буферы: 1 в наборе сцены + по 1 в наборе каждого объекта
-	// Storage буферы: 2 в наборе сцены
 	const VkDescriptorPoolSize descriptor_pool_sizes[] = {
 		{
 			.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-			.descriptorCount = 1 + max_objects,
+			.descriptorCount = 1,
 		},
 		{
 			.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 			.descriptorCount = 2,
 		},
+		{
+			.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+			.descriptorCount = 1,
+		},
+		{
+			.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+			.descriptorCount = 1,
+		},
 	};
 
 	const VkDescriptorPoolCreateInfo descriptor_pool = {
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-		// Разрешаем возвращать в пул наборы удалённых объектов через vkFreeDescriptorSets
-		.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
-		.maxSets = 1 + max_objects,
+		.maxSets = 2,
 		.poolSizeCount = sizeof(descriptor_pool_sizes) / sizeof(descriptor_pool_sizes[0]),
 		.pPoolSizes = descriptor_pool_sizes,
 	};
@@ -677,21 +865,21 @@ bool createSceneResources() {
 	if (!createMappedBuffer((sizeof(SceneUniforms) + 0xf) & ~0xf, // выравниваем до 16 байт
 	                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
 	                        vk_scene_uniform_buffer, vk_scene_uniform_buffer_allocation,
-	                        (void**)&vk_scene_uniform_buffer_memory)) {
+	                        vk_scene_uniform_buffer_memory)) {
 		return false;
 	}
 
 	if (!createMappedBuffer(sizeof(PointLightData) * max_point_lights,
 	                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
 	                        vk_point_light_buffer, vk_point_light_buffer_allocation,
-	                        (void**)&vk_point_light_buffer_memory)) {
+	                        vk_point_light_buffer_memory)) {
 		return false;
 	}
 
 	if (!createMappedBuffer(sizeof(SpotLightData) * max_spot_lights,
 	                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
 	                        vk_spot_light_buffer, vk_spot_light_buffer_allocation,
-	                        (void**)&vk_spot_light_buffer_memory)) {
+	                        vk_spot_light_buffer_memory)) {
 		return false;
 	}
 
@@ -759,14 +947,19 @@ bool createSceneResources() {
 	return true;
 }
 
-// Создаёт для объекта uniform буфер и набор дескрипторов set = 1, который на него указывает
-bool createObjectResources(Object& object) {
+bool createModelResources() {
 	auto& context = graphics::internal::context;
 
-	if (!createMappedBuffer((sizeof(ModelUniforms) + 0xf) & ~0xf, // выравниваем до 16 байт
+	// Шаг между структурами округляем вверх до выравнивания, заданного устройством
+	VkPhysicalDeviceProperties properties;
+	vkGetPhysicalDeviceProperties(context.physical_device, &properties);
+	const VkDeviceSize alignment = properties.limits.minUniformBufferOffsetAlignment;
+	model_uniform_stride = (sizeof(ModelUniforms) + alignment - 1) & ~(alignment - 1);
+
+	if (!createMappedBuffer(model_uniform_stride * max_objects,
 	                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-	                        object.uniform_buffer, object.uniform_buffer_allocation,
-	                        (void**)&object.uniform_buffer_memory)) {
+	                        vk_model_uniform_buffer, vk_model_uniform_buffer_allocation,
+	                        vk_model_uniform_buffer_memory)) {
 		return false;
 	}
 
@@ -778,25 +971,38 @@ bool createObjectResources(Object& object) {
 	};
 
 	if (vkAllocateDescriptorSets(context.device, &descriptor_set,
-	                             &object.descriptor_set) != VK_SUCCESS) {
-		std::cerr << "Failed to allocate descriptor set\n";
+	                             &vk_model_descriptor_set) != VK_SUCCESS) {
+		std::cerr << "Failed to allocate model descriptor set\n";
 		return false;
 	}
 
 	const VkDescriptorBufferInfo uniform_buffer_descriptor = {
-		.buffer = object.uniform_buffer,
+		.buffer = vk_model_uniform_buffer,
 		.offset = 0,
 		.range = sizeof(ModelUniforms),
+	};
+	const VkDescriptorImageInfo texture_descriptor = {
+		.sampler = vk_texture_sampler,
+		.imageView = vk_texture_view,
+		.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
 	};
 
 	const VkWriteDescriptorSet descriptor_writes[] = {
 		{
 			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-			.dstSet = object.descriptor_set,
+			.dstSet = vk_model_descriptor_set,
 			.dstBinding = 0,
 			.descriptorCount = 1,
-			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
 			.pBufferInfo = &uniform_buffer_descriptor,
+		},
+		{
+			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+			.dstSet = vk_model_descriptor_set,
+			.dstBinding = 1,
+			.descriptorCount = 1,
+			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+			.pImageInfo = &texture_descriptor,
 		},
 	};
 
@@ -806,37 +1012,9 @@ bool createObjectResources(Object& object) {
 	return true;
 }
 
-// Возвращает набор дескрипторов объекта в пул и уничтожает его uniform буфер
-void destroyObjectResources(Object& object) {
-	auto& context = graphics::internal::context;
-
-	vkFreeDescriptorSets(context.device, vk_descriptor_pool, 1, &object.descriptor_set);
-	destroyMappedBuffer(object.uniform_buffer, object.uniform_buffer_allocation);
-}
-
-// Добавляет объект на сцену, если ещё есть место в пуле дескрипторов
-bool addObject(Object object) {
-	if (objects.size() >= max_objects) {
-		return false;
-	}
-
-	if (!createObjectResources(object)) {
-		return false;
-	}
-
+void addObject(Object object) {
 	object.id = next_object_id++;
 	objects.push_back(object);
-	return true;
-}
-
-// Удаляет объект со сцены
-void removeObject(size_t index) {
-	// GPU может ещё рисовать прошлый кадр с этим буфером и набором,
-	// поэтому ждём, пока очередь опустеет, и только потом уничтожаем
-	vkQueueWaitIdle(graphics::internal::context.graphics_queue);
-
-	destroyObjectResources(objects[index]);
-	objects.erase(objects.begin() + index);
 }
 
 void addPointLight(float x, float y, float z, float r, float g, float b, float intensity) {
@@ -863,11 +1041,9 @@ bool objectInterface(Object& object) {
 	ImGui::DragFloat3("Scale", object.scale, 0.01f, 0.1f, 5.0f);
 
 	ImGui::SeparatorText("Material");
-	ImGui::ColorEdit3("Albedo", object.albedo);
 	ImGui::ColorEdit3("Specular", object.specular);
 	ImGui::SliderFloat("Shininess", &object.alpha, 1.0f, 256.0f, "%.0f",
 	                   ImGuiSliderFlags_Logarithmic);
-	ImGui::Checkbox("Vertex colors", &object.use_vertex_colors);
 
 	ImGui::SeparatorText("Animation");
 	if (ImGui::Button(object.animation_playing ? "Pause" : "Play")) {
@@ -954,17 +1130,17 @@ math::Matrix4 viewMatrix() {
 
 } // namespace
 
-bool initialize() {
+bool initialize(const std::filesystem::path& app_directory) {
 	// Описания наборов дескрипторов нужны конвейеру, поэтому создаём их первыми
 	if (!createDescriptorSetLayouts()) {
 		return false;
 	}
 
-	if (!createPipeline()) {
+	if (!createPipeline(app_directory)) {
 		return false;
 	}
 
-	if (!createMeshBuffers()) {
+	if (!createStaticResources(app_directory)) {
 		return false;
 	}
 
@@ -972,15 +1148,13 @@ bool initialize() {
 		return false;
 	}
 
-	if (!createSceneResources()) {
+	if (!createSceneResources() || !createModelResources()) {
 		return false;
 	}
 
 	// При запуске на сцене две пирамиды
-	if (!addObject(makeObject(-1.5f, 0.0f, 6.0f, 1.0f, 0.6f, 0.6f)) ||
-	    !addObject(makeObject( 1.5f, 0.0f, 6.0f, 0.6f, 0.6f, 1.0f))) {
-		return false;
-	}
+	addObject(makeObject(-1.5f, 0.0f, 6.0f));
+	addObject(makeObject( 1.5f, 0.0f, 6.0f));
 
 	// Один точечный источник перед пирамидами и один прожектор,
 	// который светит сверху-спереди на правую пирамиду
@@ -994,20 +1168,20 @@ void shutdown() {
 	auto& context = graphics::internal::context;
 	vkQueueWaitIdle(context.graphics_queue);
 
-	for (Object& object : objects) {
-		destroyObjectResources(object);
-	}
 	objects.clear();
 
-	// Набор сцены уничтожается вместе с пулом
+	// Оба набора уничтожаются вместе с пулом
 	vkDestroyDescriptorPool(context.device, vk_descriptor_pool, nullptr);
 
-	destroyMappedBuffer(vk_spot_light_buffer, vk_spot_light_buffer_allocation);
-	destroyMappedBuffer(vk_point_light_buffer, vk_point_light_buffer_allocation);
-	destroyMappedBuffer(vk_scene_uniform_buffer, vk_scene_uniform_buffer_allocation);
-
-	destroyMappedBuffer(vk_index_buffer, vk_index_buffer_allocation);
-	destroyMappedBuffer(vk_vertex_buffer, vk_vertex_buffer_allocation);
+	vkDestroySampler(context.device, vk_texture_sampler, nullptr);
+	vkDestroyImageView(context.device, vk_texture_view, nullptr);
+	vmaDestroyImage(context.allocator, vk_texture, vk_texture_allocation);
+	vmaDestroyBuffer(context.allocator, vk_model_uniform_buffer, vk_model_uniform_buffer_allocation);
+	vmaDestroyBuffer(context.allocator, vk_spot_light_buffer, vk_spot_light_buffer_allocation);
+	vmaDestroyBuffer(context.allocator, vk_point_light_buffer, vk_point_light_buffer_allocation);
+	vmaDestroyBuffer(context.allocator, vk_scene_uniform_buffer, vk_scene_uniform_buffer_allocation);
+	vmaDestroyBuffer(context.allocator, vk_index_buffer, vk_index_buffer_allocation);
+	vmaDestroyBuffer(context.allocator, vk_vertex_buffer, vk_vertex_buffer_allocation);
 
 	vkDestroyPipeline(context.device, vk_pipeline, nullptr);
 	vkDestroyPipelineLayout(context.device, vk_pipeline_layout, nullptr);
@@ -1130,14 +1304,14 @@ void update(double time) {
 		// Новый объект появляется в центре сцены, ближе к камере
 		ImGui::BeginDisabled(objects.size() >= max_objects);
 		if (ImGui::Button("Add pyramid")) {
-			addObject(makeObject(0.0f, 0.0f, 4.0f, 1.0f, 1.0f, 1.0f));
+			addObject(makeObject(0.0f, 0.0f, 4.0f));
 		}
 		ImGui::EndDisabled();
 
 		int remove_index = -1;
 
 		for (size_t i = 0; i < objects.size(); ++i) {
-			// У всех объектов одинаковые подписи элементов ("Position", "Albedo", ...),
+			// У всех объектов одинаковые подписи элементов ("Position", "Specular", ...),
 			// PushID с номером объекта делает их уникальными для ImGui
 			ImGui::PushID(objects[i].id);
 			if (ImGui::TreeNode("Pyramid", "Pyramid %d", objects[i].id)) {
@@ -1150,7 +1324,7 @@ void update(double time) {
 		}
 
 		if (remove_index >= 0) {
-			removeObject(size_t(remove_index));
+			objects.erase(objects.begin() + remove_index);
 		}
 	}
 
@@ -1215,20 +1389,15 @@ void update(double time) {
 		data.outer_cutoff = std::cos(toRadians(light.outer_angle));
 	}
 
-	// Каждый объект пишет свою матрицу модели и материал в свой uniform буфер
-	for (Object& object : objects) {
-		ModelUniforms& model = *object.uniform_buffer_memory;
-
+	// Пишем матрицы и материалы по выровненным смещениям в общем буфере
+	for (size_t i = 0; i < objects.size(); ++i) {
+		const Object& object = objects[i];
 		const math::Matrix4 model_matrix = objectModelMatrix(object);
-		memcpy(model.model, model_matrix.elements, sizeof(model_matrix));
-
-		for (int k = 0; k < 3; ++k) {
-			model.albedo[k] = object.albedo[k];
-			model.specular[k] = object.specular[k];
-		}
-
+		ModelUniforms model;
+		memcpy(model.model, model_matrix.elements, sizeof(model.model));
+		memcpy(model.specular, object.specular, sizeof(model.specular));
 		model.alpha = object.alpha;
-		model.use_vertex_colors = object.use_vertex_colors ? 1.0f : 0.0f;
+		memcpy(vk_model_uniform_buffer_memory + i * model_uniform_stride, &model, sizeof(model));
 	}
 }
 
@@ -1283,11 +1452,12 @@ void render(const graphics::internal::FrameData& fd) {
 	                        vk_pipeline_layout, 0, 1, &vk_scene_descriptor_set,
 	                        0, nullptr);
 
-	// Набор модели (set = 1) у каждого объекта свой: привязываем перед каждой отрисовкой
-	for (const Object& object : objects) {
+	// Набор моделей (set = 1) общий, для каждой пирамиды меняется смещение
+	for (size_t i = 0; i < objects.size(); ++i) {
+		const uint32_t dynamic_offset = uint32_t(i * model_uniform_stride);
 		vkCmdBindDescriptorSets(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-		                        vk_pipeline_layout, 1, 1, &object.descriptor_set,
-		                        0, nullptr);
+		                        vk_pipeline_layout, 1, 1, &vk_model_descriptor_set,
+		                        1, &dynamic_offset);
 
 		// Рисуем пирамиду по индексам: 12 индексов = 4 треугольника
 		vkCmdDrawIndexed(fd.command_buffer, uint32_t(vertex_count), 1, 0, 0, 0);

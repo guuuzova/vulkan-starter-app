@@ -2,7 +2,7 @@
 
 layout(location = 0) in vec3 in_world_position;
 layout(location = 1) in vec3 in_normal;
-layout(location = 2) in vec3 in_color;
+layout(location = 2) in vec2 in_uv;
 
 layout(location = 0) out vec4 out_color;
 
@@ -42,11 +42,11 @@ layout(std430, set = 0, binding = 2) readonly buffer SpotLights {
 // Набор 1: данные модели
 layout(std140, set = 1, binding = 0) uniform ModelUniforms {
 	mat4 model;
-	vec3 albedo;
 	vec3 specular;
 	float alpha;
-	float use_vertex_colors;
 } model_uniforms;
+
+layout(set = 1, binding = 1) uniform sampler2D albedo_texture;
 
 // Модель Блинн-Фонга для одного источника света:
 // L = (albedo + specular * (n * h)^alpha) * (n * l) * E
@@ -65,9 +65,7 @@ void main() {
 	const vec3 n = normalize(in_normal);
 	const vec3 v = normalize(scene_uniforms.camera_position - in_world_position);
 
-	// Альбедо материала, умноженное на цвет вершины (если цвета вершин включены)
-	const vec3 albedo = model_uniforms.albedo *
-	                    mix(vec3(1), in_color, model_uniforms.use_vertex_colors);
+	const vec3 albedo = texture(albedo_texture, in_uv).rgb;
 
 	// Рассеянный свет
 	vec3 color = scene_uniforms.ambient_light * albedo;

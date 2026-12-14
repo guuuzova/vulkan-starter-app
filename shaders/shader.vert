@@ -2,11 +2,11 @@
 
 layout(location = 0) in vec3 in_position;
 layout(location = 1) in vec3 in_normal;
-layout(location = 2) in vec3 in_color;
+layout(location = 2) in vec2 in_uv;
 
 layout(location = 0) out vec3 out_world_position;
 layout(location = 1) out vec3 out_normal;
-layout(location = 2) out vec3 out_color;
+layout(location = 2) out vec2 out_uv;
 
 // Набор 0: общие данные сцены
 layout(std140, set = 0, binding = 0) uniform SceneUniforms {
@@ -22,10 +22,8 @@ layout(std140, set = 0, binding = 0) uniform SceneUniforms {
 // Набор 1: данные модели
 layout(std140, set = 1, binding = 0) uniform ModelUniforms {
 	mat4 model;
-	vec3 albedo;
 	vec3 specular;
 	float alpha;
-	float use_vertex_colors;
 } model_uniforms;
 
 void main() {
@@ -37,5 +35,5 @@ void main() {
 	// Нормаль переводится в мировые координаты транспонированной обратной матрицей
 	// модели: при неравномерном масштабе обычная матрица модели "наклонила" бы нормаль
 	out_normal = transpose(inverse(mat3(model_uniforms.model))) * in_normal;
-	out_color = in_color;
+	out_uv = in_uv;
 }
