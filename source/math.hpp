@@ -12,6 +12,14 @@ inline Vector3 operator-(Vector3 a, Vector3 b) {
 	return { a.x - b.x, a.y - b.y, a.z - b.z };
 }
 
+inline Vector3 operator*(Vector3 v, float factor) {
+	return { v.x * factor, v.y * factor, v.z * factor };
+}
+
+inline float dot(Vector3 a, Vector3 b) {
+	return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
 // Векторное произведение: вектор, перпендикулярный a и b
 inline Vector3 cross(Vector3 a, Vector3 b) {
 	return {
@@ -23,7 +31,7 @@ inline Vector3 cross(Vector3 a, Vector3 b) {
 
 // Вектор того же направления единичной длины
 inline Vector3 normalize(Vector3 v) {
-	const float length = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+	const float length = std::sqrt(dot(v, v));
 	return { v.x / length, v.y / length, v.z / length };
 }
 
@@ -103,6 +111,24 @@ struct Matrix4 {
 		result.at(0, 1) = -s;
 		result.at(1, 0) = s;
 		result.at(1, 1) = c;
+		return result;
+	}
+
+	// Матрица вида: ось Z смотрит вперёд, ось Y направлена вниз
+	static Matrix4 lookAt(Vector3 eye, Vector3 target, Vector3 down) {
+		const Vector3 forward = normalize(target - eye);
+		const Vector3 right = normalize(cross(down, forward));
+		const Vector3 view_down = cross(forward, right);
+		const Vector3 axes[] = { right, view_down, forward };
+
+		Matrix4 result = identity();
+		for (int row = 0; row < 3; ++row) {
+			const Vector3 axis = axes[row];
+			result.at(row, 0) = axis.x;
+			result.at(row, 1) = axis.y;
+			result.at(row, 2) = axis.z;
+			result.at(row, 3) = -dot(axis, eye);
+		}
 		return result;
 	}
 

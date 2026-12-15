@@ -11,6 +11,7 @@ layout(location = 2) out vec2 out_uv;
 // Набор 0: общие данные сцены
 layout(std140, set = 0, binding = 0) uniform SceneUniforms {
 	mat4 view_projection;
+	mat4 light_view_projection;
 	vec3 camera_position;
 	vec3 directional_light_direction;
 	vec3 directional_light_color;
@@ -24,6 +25,7 @@ layout(std140, set = 1, binding = 0) uniform ModelUniforms {
 	mat4 model;
 	vec3 specular;
 	float alpha;
+	uint use_texture;
 } model_uniforms;
 
 void main() {

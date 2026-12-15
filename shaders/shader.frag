@@ -22,6 +22,7 @@ struct SpotLight {
 // Набор 0: общие данные сцены
 layout(std140, set = 0, binding = 0) uniform SceneUniforms {
 	mat4 view_projection;
+	mat4 light_view_projection;
 	vec3 camera_position;
 	vec3 directional_light_direction;
 	vec3 directional_light_color;
@@ -39,11 +40,14 @@ layout(std430, set = 0, binding = 2) readonly buffer SpotLights {
 	SpotLight spot_lights[];
 };
 
+layout(set = 0, binding = 3) uniform sampler2DShadow shadow_map;
+
 // Набор 1: данные модели
 layout(std140, set = 1, binding = 0) uniform ModelUniforms {
 	mat4 model;
 	vec3 specular;
 	float alpha;
+	uint use_texture;
 } model_uniforms;
 
 layout(set = 1, binding = 1) uniform sampler2D albedo_texture;
@@ -61,18 +65,33 @@ vec3 blinnPhong(vec3 albedo, vec3 n, vec3 v, vec3 l, vec3 light) {
 	       n_dot_l * light;
 }
 
+float sunlightVisibility(vec3 world_position) {
+	const vec4 light_clip = scene_uniforms.light_view_projection * vec4(world_position, 1.0);
+	const vec3 light_ndc = light_clip.xyz / light_clip.w;
+	const vec2 uv = light_ndc.xy * 0.5 + 0.5;
+	if (light_ndc.z < 0.0 || light_ndc.z >= 1.0 ||
+	    any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) {
+		return 1.0;
+	}
+
+	// Сэмплер сравнивает глубину точки с ближайшей к солнцу глубиной
+	return texture(shadow_map, vec3(uv, light_ndc.z));
+}
+
 void main() {
 	const vec3 n = normalize(in_normal);
 	const vec3 v = normalize(scene_uniforms.camera_position - in_world_position);
 
-	const vec3 albedo = texture(albedo_texture, in_uv).rgb;
+	const vec3 albedo = model_uniforms.use_texture != 0u
+		? texture(albedo_texture, in_uv).rgb
+		: vec3(0.48, 0.50, 0.54);
 
 	// Рассеянный свет
 	vec3 color = scene_uniforms.ambient_light * albedo;
 
-	// Направленный источник: у всех точек одно направление, затухания нет
+	// Карта теней ослабляет вклад только направленного источника
 	color += blinnPhong(albedo, n, v, normalize(-scene_uniforms.directional_light_direction),
-	                    scene_uniforms.directional_light_color);
+	                    scene_uniforms.directional_light_color) * sunlightVisibility(in_world_position);
 
 	// Точечные источники: затухание по закону обратных квадратов 1 / D^2
 	for (uint i = 0; i < scene_uniforms.point_light_count; ++i) {

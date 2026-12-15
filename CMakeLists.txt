@@ -93,7 +93,7 @@ find_program(GLSLC_FOUND NAMES glslc HINTS "$ENV{VULKAN_SDK}/Bin" REQUIRED)
 set(SHADER_BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/compiled-shaders")
 file(MAKE_DIRECTORY "${SHADER_BINARY_DIR}")
 
-foreach(SHADER_FILE IN ITEMS shader.vert shader.frag)
+foreach(SHADER_FILE IN ITEMS shader.vert shader.frag shadow.vert)
 	set(SHADER_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SHADER_FILE}")
 	set(SHADER_BINARY "${SHADER_BINARY_DIR}/${SHADER_FILE}.spv")
 	add_custom_command(
